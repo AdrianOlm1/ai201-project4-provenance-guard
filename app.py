@@ -16,6 +16,7 @@ Detection logic lives in detection/; persistence in storage.py. Run: python app.
 
 import hashlib
 import hmac
+import json
 import os
 import uuid
 
@@ -24,7 +25,7 @@ from flask import Flask, jsonify, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
-from detection import run_pipeline, make_label
+from detection import run_pipeline, run_image_pipeline, make_label
 from storage import Store
 
 load_dotenv()
@@ -54,6 +55,36 @@ def _bad_request(msg, code=400):
 
 # --- Endpoints --------------------------------------------------------------------
 
+@app.route("/", methods=["GET"])
+def index():
+    """Friendly landing page listing the available endpoints."""
+    html = """<!doctype html><meta charset="utf-8">
+<title>Provenance Guard</title>
+<style>body{font-family:system-ui;margin:2rem;max-width:720px;line-height:1.5}
+code{background:#f0f0f0;padding:.1rem .35rem;border-radius:4px}
+li{margin:.3rem 0}a{color:#2563eb}</style>
+<h1>🛡️ Provenance Guard</h1>
+<p>A multi-signal AI-content attribution backend. The endpoints below are the API —
+there's no UI for the POST routes, so use <code>curl</code> or the walkthrough script.</p>
+<h2>Click to open (GET)</h2>
+<ul>
+  <li><a href="/health">/health</a> — liveness + whether Groq is configured</li>
+  <li><a href="/log">/log</a> — recent audit-log entries</li>
+  <li><a href="/appeals">/appeals</a> — human-review queue</li>
+  <li><a href="/dashboard?format=html">/dashboard?format=html</a> — analytics view</li>
+</ul>
+<h2>POST routes (use curl)</h2>
+<ul>
+  <li><code>POST /submit</code> — classify text <code>{text, creator_id}</code></li>
+  <li><code>POST /appeal</code> — contest a verdict <code>{content_id, creator_reasoning}</code></li>
+  <li><code>POST /verify-human</code> — issue a verified-human credential</li>
+</ul>
+<p>Try a submission:</p>
+<pre><code>curl -X POST http://127.0.0.1:5000/submit -H "Content-Type: application/json" \\
+  -d '{"text":"your text here","creator_id":"me"}'</code></pre>"""
+    return html, 200, {"Content-Type": "text/html; charset=utf-8"}
+
+
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({
@@ -67,16 +98,49 @@ def health():
 @limiter.limit(SUBMIT_LIMITS)
 def submit():
     data = request.get_json(silent=True) or {}
-    text = (data.get("text") or "").strip()
     creator_id = (data.get("creator_id") or "").strip()
+    content_type = (data.get("content_type") or "text").strip().lower()
 
-    if not text:
-        return _bad_request("Missing required field: 'text'.")
     if not creator_id:
         return _bad_request("Missing required field: 'creator_id'.")
 
-    # Run the multi-signal pipeline and score it.
-    signals, verdict = run_pipeline(text)
+    # --- Run the pipeline for the requested content type (multi-modal) ---
+    if content_type in ("text", ""):
+        content_type = "text"
+        text = (data.get("text") or "").strip()
+        if not text:
+            return _bad_request("Missing required field: 'text'.")
+        signals, verdict = run_pipeline(text)
+        record_text = text
+        signals_public = {
+            "llm": {
+                "p_ai": signals["llm"].get("p_ai"),
+                "available": signals["llm"].get("available", False),
+                "rationale": signals["llm"].get("rationale"),
+            },
+            "stylometric": signals["stylometric"],
+            "lexical": signals["lexical"],
+        }
+        score_cols = {
+            "llm_score": verdict["signal_scores"]["llm"],
+            "stylometric_score": verdict["signal_scores"]["stylometric"],
+            "lexical_score": verdict["signal_scores"]["lexical"],
+        }
+    elif content_type in ("image", "image_metadata"):
+        content_type = "image_metadata"
+        metadata = data.get("metadata")
+        if not isinstance(metadata, dict) or not metadata:
+            return _bad_request(
+                "For content_type 'image_metadata', provide a non-empty 'metadata' "
+                "object (e.g. generator_software, has_camera_exif, has_c2pa_ai_marker, "
+                "description).")
+        signals, verdict = run_image_pipeline(metadata)
+        record_text = metadata.get("description") or json.dumps(metadata)
+        signals_public = signals
+        score_cols = {}  # text-specific score columns don't apply to images
+    else:
+        return _bad_request(
+            f"Unsupported content_type '{content_type}'. Use 'text' or 'image_metadata'.")
 
     verified = store.is_verified_human(creator_id)
     label = make_label(verdict["attribution"], verdict["confidence"],
@@ -88,17 +152,17 @@ def submit():
     store.save_submission({
         "content_id": content_id,
         "creator_id": creator_id,
-        "text": text,
+        "content_type": content_type,
+        "text": record_text,
         "created_at": created_at,
         "attribution": verdict["attribution"],
         "ai_probability": verdict["ai_probability"],
         "confidence": verdict["confidence"],
-        "llm_score": verdict["signal_scores"]["llm"],
-        "stylometric_score": verdict["signal_scores"]["stylometric"],
-        "lexical_score": verdict["signal_scores"]["lexical"],
+        "signals_json": json.dumps(verdict["signal_scores"]),
         "label": label,
         "status": "classified",
         "appeal_reasoning": None,
+        **score_cols,
     })
 
     # Structured audit-log entry for the classification decision.
@@ -106,6 +170,7 @@ def submit():
         content_id, "classification",
         {
             "creator_id": creator_id,
+            "content_type": content_type,
             "attribution": verdict["attribution"],
             "ai_probability": verdict["ai_probability"],
             "confidence": verdict["confidence"],
@@ -120,19 +185,12 @@ def submit():
     return jsonify({
         "content_id": content_id,
         "creator_id": creator_id,
+        "content_type": content_type,
         "attribution": verdict["attribution"],
         "ai_probability": verdict["ai_probability"],
         "confidence": verdict["confidence"],
         "label": label,
-        "signals": {
-            "llm": {
-                "p_ai": signals["llm"].get("p_ai"),
-                "available": signals["llm"].get("available", False),
-                "rationale": signals["llm"].get("rationale"),
-            },
-            "stylometric": signals["stylometric"],
-            "lexical": signals["lexical"],
-        },
+        "signals": signals_public,
         "weights_applied": verdict["weights_applied"],
         "reliability": verdict["reliability"],
         "verified_human": verified,
@@ -165,12 +223,11 @@ def appeal():
             "appeal_reasoning": reasoning,
             "status": "under_review",
             "original_decision": {
+                "content_type": submission["content_type"],
                 "attribution": submission["attribution"],
                 "ai_probability": submission["ai_probability"],
                 "confidence": submission["confidence"],
-                "llm_score": submission["llm_score"],
-                "stylometric_score": submission["stylometric_score"],
-                "lexical_score": submission["lexical_score"],
+                "signal_scores": json.loads(submission["signals_json"]),
             },
         },
         creator_id=submission["creator_id"],
@@ -198,15 +255,12 @@ def appeals_queue():
     queue = [{
         "content_id": r["content_id"],
         "creator_id": r["creator_id"],
-        "text": r["text"],
+        "content_type": r["content_type"],
+        "content": r["text"],
         "original_attribution": r["attribution"],
         "ai_probability": r["ai_probability"],
         "confidence": r["confidence"],
-        "signal_scores": {
-            "llm": r["llm_score"],
-            "stylometric": r["stylometric_score"],
-            "lexical": r["lexical_score"],
-        },
+        "signal_scores": json.loads(r["signals_json"]),
         "appeal_reasoning": r["appeal_reasoning"],
         "submitted_at": r["created_at"],
     } for r in rows]

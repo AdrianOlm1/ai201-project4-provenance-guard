@@ -9,7 +9,12 @@ is unset — the LLM signal degrades and scoring falls back to the two heuristic
 
 import sys
 
+from dotenv import load_dotenv
+
 from detection import run_pipeline, make_label
+
+# Load GROQ_API_KEY from .env if present, so the LLM signal runs when configured.
+load_dotenv()
 
 # Windows consoles default to cp1252, which can't encode the label emoji.
 if hasattr(sys.stdout, "reconfigure"):

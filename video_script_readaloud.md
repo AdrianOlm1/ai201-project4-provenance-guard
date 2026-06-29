@@ -92,6 +92,16 @@ for i in $(seq 1 12); do curl -s -o /dev/null -w "%{http_code}\n" -X POST http:/
 "And it's rate-limited — ten submissions a minute. The first ten come back 200, then it's
 429s. A real creator never hits this; a script trying to flood it does."
 
+**[OPTIONAL bonus — multi-modal, ~20s. Insert before the close if you want to show it.]**
+```bash
+curl -s -X POST http://127.0.0.1:5000/submit -H "Content-Type: application/json" -d '{"content_type":"image_metadata","creator_id":"artist-1","metadata":{"generator_software":"Midjourney v6","has_camera_exif":false,"description":"a sweeping cyberpunk cityscape at dusk"}}' | python -m json.tool
+```
+"The pipeline isn't text-only. If I pass `content_type: image_metadata`, it routes
+through a separate image-provenance pipeline — it reads the metadata, sees this came from
+Midjourney, and returns 'Likely AI-generated.' If I sent it real camera EXIF instead,
+it'd come back human. Same labels, same appeals, same audit log — just a second content
+type."
+
 **[3:05 — close]**
 
 "So that's Provenance Guard: three-signal detection, calibrated confidence that

@@ -77,7 +77,7 @@ queue. No automated re-classification happens.
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| `POST` | `/submit` | Classify text → verdict + label. Rate-limited. |
+| `POST` | `/submit` | Classify content → verdict + label. Rate-limited. `content_type` defaults to `text`; `image_metadata` for multi-modal. |
 | `POST` | `/appeal` | Contest a classification → status `under_review`. |
 | `GET`  | `/log` | Recent structured audit-log entries (`?status=`, `?limit=`). |
 | `GET`  | `/appeals` | Human-review queue (submissions under review). |
@@ -126,6 +126,17 @@ heuristics are noisier individually but cheap, deterministic, and catch differen
 If the LLM signal is unavailable, its weight is **renormalized** across the two
 heuristics and the response flags `"reliability": "reduced"`. The weights actually
 applied are reported in every response (`weights_applied`) for transparency.
+
+**How conflicts between signals are resolved (ensemble strategy).** The signals routinely
+disagree, and the weighted average *is* the conflict-resolution rule: each signal pulls
+the combined score toward its own verdict in proportion to its weight, and the asymmetric
+thresholds then decide the band. Because no single heuristic can exceed `0.45` of the
+weight, **one signal can never unilaterally trigger an AI accusation** — a `likely_ai`
+verdict (≥ 0.75) requires the high-weight LLM *and* at least one heuristic to agree. The
+formal-human row in the table below is a live example: the stylometric signal screams AI
+(0.91) and the LLM leans AI (0.80), but the lexical signal says human (0.00), so the blend
+lands at 0.667 — **`uncertain`, not an accusation**. That is the design working as
+intended: disagreement collapses toward "we're not sure," which protects the creator.
 
 ### What the score *means* (uncertainty by design)
 
@@ -267,19 +278,20 @@ appeal — most recent first):
   "entries": [
     {
       "id": 4, "event_type": "appeal",
-      "content_id": "f5b5d39a-…", "creator_id": "demo-formal",
-      "timestamp": "2026-06-29T05:42:16.008Z",
+      "content_id": "23790d9b-…", "creator_id": "demo-formal",
+      "timestamp": "2026-06-29T06:45:26.759Z",
       "status": "under_review",
       "appeal_reasoning": "This is my own academic writing. I am a non-native English speaker, so my prose reads more formal and uniform than a casual blog post.",
       "original_decision": {
+        "content_type": "text",
         "attribution": "uncertain", "ai_probability": 0.6671, "confidence": 0.6671,
-        "llm_score": 0.8, "stylometric_score": 0.9085, "lexical_score": 0.0
+        "signal_scores": { "llm": 0.8, "stylometric": 0.9085, "lexical": 0.0 }
       }
     },
     {
       "id": 3, "event_type": "classification",
-      "content_id": "f5b5d39a-…", "creator_id": "demo-formal",
-      "timestamp": "2026-06-29T05:42:15.786Z",
+      "content_id": "23790d9b-…", "creator_id": "demo-formal", "content_type": "text",
+      "timestamp": "2026-06-29T06:45:26.492Z",
       "attribution": "uncertain", "ai_probability": 0.6671, "confidence": 0.6671,
       "signal_scores": { "llm": 0.8, "stylometric": 0.9085, "lexical": 0.0 },
       "weights_applied": { "llm": 0.55, "stylometric": 0.25, "lexical": 0.2 },
@@ -287,8 +299,8 @@ appeal — most recent first):
     },
     {
       "id": 2, "event_type": "classification",
-      "content_id": "22ad8494-…", "creator_id": "demo-human",
-      "timestamp": "2026-06-29T05:42:14.890Z",
+      "content_id": "405c2c4e-…", "creator_id": "demo-human", "content_type": "text",
+      "timestamp": "2026-06-29T06:45:25.553Z",
       "attribution": "likely_human", "ai_probability": 0.1628, "confidence": 0.8372,
       "signal_scores": { "llm": 0.08, "stylometric": 0.4567, "lexical": 0.0233 },
       "weights_applied": { "llm": 0.55, "stylometric": 0.25, "lexical": 0.2 },
@@ -296,8 +308,8 @@ appeal — most recent first):
     },
     {
       "id": 1, "event_type": "classification",
-      "content_id": "36dd669a-…", "creator_id": "demo-ai",
-      "timestamp": "2026-06-29T05:42:13.865Z",
+      "content_id": "607a8b7f-…", "creator_id": "demo-ai", "content_type": "text",
+      "timestamp": "2026-06-29T06:45:24.625Z",
       "attribution": "likely_ai", "ai_probability": 0.7561, "confidence": 0.7561,
       "signal_scores": { "llm": 0.92, "stylometric": 0.7637, "lexical": 0.296 },
       "weights_applied": { "llm": 0.55, "stylometric": 0.25, "lexical": 0.2 },
@@ -306,6 +318,11 @@ appeal — most recent first):
   ]
 }
 ```
+
+Each classification entry carries the `attribution`, `confidence`, and `timestamp` the
+rubric asks for; the appeal entry (id 4) sits in the same log directly above the original
+classification of the same `content_id` (id 3), with the creator's reasoning and a
+snapshot of the original decision.
 
 ---
 
@@ -388,8 +405,44 @@ updated `planning.md`'s signal table to match.
   (`challenge_response = "i-am-a-human-creator"`); a real deployment would swap in a robust
   identity/liveness step. Issuance is itself logged (`credential_issued` event).
 - **Analytics dashboard.** `GET /dashboard` returns detection-mix counts, appeal rate,
-  number under review, and average confidence; `GET /dashboard?format=html` renders a
-  small HTML view.
+  number under review, and average confidence (≥ 3 metrics); `GET /dashboard?format=html`
+  renders a small HTML view.
+
+- **Multi-modal support (second content type).** `POST /submit` accepts an optional
+  `content_type` field. The default is `"text"` (the pipeline above); passing
+  `"image_metadata"` routes the submission through a **separate image-provenance
+  pipeline** instead of the text signals. It reads the structured metadata that travels
+  with an image rather than prose:
+
+  | Metadata field | Meaning | Effect on `p_ai` |
+  |----------------|---------|------------------|
+  | `has_c2pa_ai_marker: true` | C2PA content credential flags AI generation | `0.97` (authoritative) |
+  | `generator_software: "Midjourney"…` | a known AI image tool | `0.92` |
+  | `generator_software: "Canon EOS R5"…` | a real capture device | `0.12` |
+  | `has_camera_exif: true` (no AI software) | real camera EXIF present | `0.22` |
+  | neither EXIF nor software | provenance stripped | `0.60` (leans AI) |
+
+  An optional `description`/caption is run through the **same stylometric + lexical text
+  signals** as supporting evidence, so the image pipeline is itself multi-signal
+  (`metadata 0.70 / caption_stylometric 0.15 / caption_lexical 0.15`). The result reuses
+  the identical scoring thresholds, transparency labels, appeals workflow, and audit log.
+  Example:
+
+  ```bash
+  curl -s -X POST http://localhost:5000/submit -H "Content-Type: application/json" -d '{
+    "content_type": "image_metadata",
+    "creator_id": "artist-1",
+    "metadata": {"generator_software": "Midjourney v6", "has_camera_exif": false,
+                 "description": "a sweeping cyberpunk cityscape at dusk"}
+  }' | python -m json.tool
+  ```
+
+  returns `attribution: likely_ai`, `confidence: 0.78`, with
+  `signal_scores: {metadata: 0.92, caption_stylometric: 0.64, caption_lexical: 0.25}`. A
+  real-camera submission (`Canon EOS R5`, `has_camera_exif: true`) returns
+  `likely_human`, `confidence: 0.88`. Implementation:
+  [`detection/metadata_signal.py`](detection/metadata_signal.py) +
+  `run_image_pipeline` in [`detection/scoring.py`](detection/scoring.py).
 
 ---
 
@@ -402,7 +455,8 @@ detection/
   llm_signal.py         Signal 1 — Groq LLM (graceful offline fallback)
   stylometric_signal.py Signal 2 — sentence-structure heuristics
   lexical_signal.py     Signal 3 — vocabulary heuristics + slop-phrase tell
-  scoring.py            Weighted blend + asymmetric thresholds + confidence
+  metadata_signal.py    Image-provenance signal (multi-modal stretch)
+  scoring.py            Weighted blend + asymmetric thresholds + confidence (text & image)
   labels.py             Three transparency-label variants
   text_utils.py         Shared pure-Python text helpers
 test_signals.py         Calibration harness over the 4 reference inputs

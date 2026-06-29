@@ -241,3 +241,9 @@ We're showing this honestly rather than guessing. Treat the authorship as unveri
   creators get a `✔ Verified human` badge prepended to their label.
 - **Analytics dashboard (DONE):** `GET /dashboard` returns detection-mix counts, appeal
   rate, and average confidence (+ a tiny HTML view at `/dashboard?format=html`).
+- **Multi-modal support (DONE):** `POST /submit` accepts `content_type: "image_metadata"`
+  alongside the default `"text"`. A separate `run_image_pipeline` scores image-provenance
+  metadata (generator software, camera EXIF, C2PA AI credential) as its primary signal,
+  with an optional caption analyzed by the text stylometric + lexical signals
+  (`metadata 0.70 / caption_stylometric 0.15 / caption_lexical 0.15`). It reuses the same
+  thresholds, labels, appeals, and audit log. See README "Multi-modal support".

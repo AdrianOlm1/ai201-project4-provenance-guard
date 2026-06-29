@@ -34,14 +34,16 @@ class Store:
             CREATE TABLE IF NOT EXISTS submissions (
                 content_id      TEXT PRIMARY KEY,
                 creator_id      TEXT NOT NULL,
+                content_type    TEXT NOT NULL DEFAULT 'text',
                 text            TEXT NOT NULL,
                 created_at      TEXT NOT NULL,
                 attribution     TEXT NOT NULL,
                 ai_probability  REAL NOT NULL,
                 confidence      REAL NOT NULL,
                 llm_score       REAL,
-                stylometric_score REAL NOT NULL,
-                lexical_score   REAL NOT NULL,
+                stylometric_score REAL,
+                lexical_score   REAL,
+                signals_json    TEXT NOT NULL,
                 label           TEXT NOT NULL,
                 status          TEXT NOT NULL,
                 appeal_reasoning TEXT
@@ -68,14 +70,17 @@ class Store:
     # ---- submissions -----------------------------------------------------------
 
     def save_submission(self, row):
+        row = {"content_type": "text", "llm_score": None, "stylometric_score": None,
+               "lexical_score": None, **row}
         self._conn.execute(
             """INSERT INTO submissions
-               (content_id, creator_id, text, created_at, attribution, ai_probability,
-                confidence, llm_score, stylometric_score, lexical_score, label, status,
-                appeal_reasoning)
-               VALUES (:content_id, :creator_id, :text, :created_at, :attribution,
-                       :ai_probability, :confidence, :llm_score, :stylometric_score,
-                       :lexical_score, :label, :status, :appeal_reasoning)""",
+               (content_id, creator_id, content_type, text, created_at, attribution,
+                ai_probability, confidence, llm_score, stylometric_score, lexical_score,
+                signals_json, label, status, appeal_reasoning)
+               VALUES (:content_id, :creator_id, :content_type, :text, :created_at,
+                       :attribution, :ai_probability, :confidence, :llm_score,
+                       :stylometric_score, :lexical_score, :signals_json, :label, :status,
+                       :appeal_reasoning)""",
             row,
         )
         self._conn.commit()

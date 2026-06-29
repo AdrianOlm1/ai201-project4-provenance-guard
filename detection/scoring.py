@@ -9,6 +9,7 @@ reports a confidence that drives the transparency label.
 from .llm_signal import llm_signal
 from .stylometric_signal import stylometric_signal
 from .lexical_signal import lexical_signal
+from .metadata_signal import metadata_signal
 
 # Blend weights (sum to 1.0 when all signals present). LLM is the most informative
 # single signal; the heuristics are noisier individually but cheap and deterministic.
@@ -84,9 +85,9 @@ def score(signals):
 
 
 def run_pipeline(text):
-    """Run all three signals on `text` and return the raw signals + the scored verdict.
+    """Run all three text signals on `text` and return the raw signals + scored verdict.
 
-    This is the single entry point the Flask app calls.
+    This is the entry point the Flask app calls for the default `text` content type.
     """
     signals = {
         "llm": llm_signal(text),
@@ -94,4 +95,52 @@ def run_pipeline(text):
         "lexical": lexical_signal(text),
     }
     verdict = score(signals)
+    return signals, verdict
+
+
+# Weights for the image-metadata content type. The metadata provenance signal dominates;
+# an optional caption is analyzed by the text heuristics as supporting evidence.
+IMAGE_WEIGHTS = {"metadata": 0.70, "caption_stylometric": 0.15, "caption_lexical": 0.15}
+
+
+def run_image_pipeline(metadata):
+    """Multi-modal path: score an image from its provenance `metadata` dict.
+
+    Returns the same (signals, verdict) shape as run_pipeline so it reuses the label,
+    storage, and audit machinery. If a `description`/caption is present it is run through
+    the text heuristics as a secondary signal; otherwise the metadata signal stands alone.
+    """
+    meta = metadata_signal(metadata)
+    caption = (metadata.get("description") or "").strip()
+
+    signals = {"metadata": meta}
+    pairs = [(IMAGE_WEIGHTS["metadata"], meta["p_ai"])]
+
+    if caption:
+        cap_sty = stylometric_signal(caption)
+        cap_lex = lexical_signal(caption)
+        signals["caption_stylometric"] = cap_sty
+        signals["caption_lexical"] = cap_lex
+        pairs.append((IMAGE_WEIGHTS["caption_stylometric"], cap_sty["p_ai"]))
+        pairs.append((IMAGE_WEIGHTS["caption_lexical"], cap_lex["p_ai"]))
+
+    ai_probability = round(_blend(pairs), 4)
+    if ai_probability >= AI_THRESHOLD:
+        attribution = "likely_ai"
+    elif ai_probability <= HUMAN_THRESHOLD:
+        attribution = "likely_human"
+    else:
+        attribution = "uncertain"
+    confidence = round(max(ai_probability, 1.0 - ai_probability), 4)
+
+    signal_scores = {k: signals[k]["p_ai"] for k in signals}
+    verdict = {
+        "ai_probability": ai_probability,
+        "attribution": attribution,
+        "confidence": confidence,
+        "signal_scores": signal_scores,
+        "weights_applied": {k: IMAGE_WEIGHTS[k] for k in signal_scores},
+        "llm_available": False,
+        "reliability": "full (image-metadata pipeline)",
+    }
     return signals, verdict
