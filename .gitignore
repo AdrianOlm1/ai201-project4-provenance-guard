@@ -19,3 +19,6 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Video scripts — kept out of the repo
+video_script*.md
